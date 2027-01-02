@@ -19,12 +19,12 @@ import NimbleViews
 // be completely soft and smooth, zero stutter:
 //  - presentation/dismissal: one spring, transform + opacity
 //    only (no layout animation, no animated shadows);
-//  - paging: native TabView paging, finger-following, no
-//    custom gesture math per frame; delight lives around
-//    it — direction-aware header slide/fade, staggered
-//    row reveal, morphing dots, selection haptic — all
-//    transform/opacity springs keyed to the page change,
-//    never layout animation;
+//  - paging: native paging scroll (TabView on iOS 16),
+//    finger-following; the dots morph live with the
+//    fractional scroll position (isolated model, so only
+//    the dots re-render per scroll tick), and delight
+//    lives around it — direction-aware header slide/fade,
+//    staggered row reveal, selection haptic;
 //  - glass: ONE wasmGlassSurface for the whole card over a
 //    readability floor (page-coloured fill, slider-driven
 //    with a minimum, like the Downloads card) plus a dimmed
@@ -681,8 +681,62 @@ private struct _PagerContentHeightKey: PreferenceKey {
 	}
 }
 
+
+/// Live fractional page for the dots, isolated in its own
+/// observable so a scroll tick re-renders only the tiny
+/// dots row — never the pager, pages or card shell. That
+/// isolation is what keeps finger-following dots free:
+/// TabView never exposed its scroll offset, so the dots
+/// could only jump after a page settled (Mustafa's
+/// 2027-01-02 screenshot: Fixes page showing, first dot
+/// still lit). The paging ScrollView + scroll geometry
+/// feed the exact fractional page instead.
+private final class _PagerDotsModel: ObservableObject {
+	@Published private(set) var fractionalPage: CGFloat = 0
+	/// False until geometry has measured this pager (and
+	/// after a programmatic jump on systems without the
+	/// geometry feed): dots then read the settled page.
+	@Published private(set) var isLive = false
+
+	func update(fractionalPage value: CGFloat, count: Int) {
+		let clamped = min(max(value, 0), CGFloat(max(count - 1, 0)))
+		guard !isLive || abs(clamped - fractionalPage) >= 0.0005
+		else { return }
+		fractionalPage = clamped
+		isLive = true
+	}
+
+	func invalidate() {
+		if isLive { isLive = false }
+	}
+}
+
+/// Feeds the exact fractional page from scroll geometry
+/// (iOS 18+). visibleRect is in content coordinates and
+/// pages are exactly one container wide with no spacing,
+/// so minX / container width is the fractional page in
+/// both LTR and RTL. Older systems keep settled dots.
+private struct _PagerGeometryFeed: ViewModifier {
+	let model: _PagerDotsModel
+	let count: Int
+	func body(content: Content) -> some View {
+		if #available(iOS 18.0, *) {
+			content.onScrollGeometryChange(for: CGFloat.self) { geometry in
+				geometry.containerSize.width > 0
+					? geometry.visibleRect.minX
+						/ geometry.containerSize.width
+					: 0
+			} action: { _, fractional in
+				model.update(fractionalPage: fractional, count: count)
+			}
+		} else {
+			content
+		}
+	}
+}
+
 private struct _WhatsNewPager: View, Equatable {
-	/// The pager is the heavy subtree (TabView + pages);
+	/// The pager is the heavy subtree (scroll + pages);
 	/// the card shell re-renders on every drag frame, so
 	/// equality on the content inputs lets SwiftUI skip
 	/// rebuilding it while the card moves. Internal page
@@ -733,6 +787,10 @@ private struct _WhatsNewPager: View, Equatable {
 	/// rows get the same staggered reveal as every page
 	/// swiped to afterwards.
 	@State private var _revealed = false
+	/// Live fractional page for the dots (see model above)
+	/// and the paging scroll position they jump to.
+	@StateObject private var _dotsModel = _PagerDotsModel()
+	@State private var _scrollID: Int?
 	@Environment(\.accessibilityReduceMotion) private var _reduceMotion
 
 	private var _pageBinding: Binding<Int> {
@@ -831,13 +889,7 @@ private struct _WhatsNewPager: View, Equatable {
 				       idealHeight: _contentIdealHeight,
 				       maxHeight: _contentIdealHeight)
 			} else {
-				TabView(selection: _pageBinding) {
-					ForEach(Array(pages.enumerated()), id: \.offset) { index, page in
-						_pageView(page, isActive: index == _page && _revealed)
-							.tag(index)
-					}
-				}
-				.tabViewStyle(.page(indexDisplayMode: .never))
+				_pager(pages: pages)
 				// Height to content: ideal/max are the
 				// tallest page's real list height, so a
 				// short update gets a short card with no
@@ -869,8 +921,61 @@ private struct _WhatsNewPager: View, Equatable {
 			// selection feedback iOS gives its own pagers.
 			UISelectionFeedbackGenerator().selectionChanged()
 		}
-		.onChange(of: notes) { _ in _measuredContentHeight = 0 }
+		.onChange(of: notes) { _ in
+			_measuredContentHeight = 0
+			_dotsModel.invalidate()
+		}
 		.onChange(of: landscape) { _ in _measuredContentHeight = 0 }
+	}
+
+
+	/// Paging scroll on iOS 17+: real scroll physics and,
+	/// via the geometry feed, a live fractional page for
+	/// the dots. iOS 16 keeps TabView paging (settled dots
+	/// only — it exposes no offset to follow).
+	@ViewBuilder
+	private func _pager(pages: [_Page]) -> some View {
+		if #available(iOS 17.0, *) {
+			ScrollView(.horizontal, showsIndicators: false) {
+				LazyHStack(alignment: .top, spacing: 0) {
+					ForEach(Array(pages.enumerated()),
+					        id: \.offset) { index, page in
+						_pageView(page,
+						          isActive: index == _page && _revealed)
+							.containerRelativeFrame(.horizontal)
+							.frame(maxHeight: .infinity)
+							.id(index)
+					}
+				}
+				.scrollTargetLayout()
+			}
+			.scrollTargetBehavior(.viewAligned)
+			.scrollPosition(id: $_scrollID)
+			.modifier(_PagerGeometryFeed(
+				model: _dotsModel, count: pages.count))
+			.onAppear {
+				if _scrollID == nil { _scrollID = _page }
+			}
+			.onChange(of: _scrollID) { id in
+				// A swipe landed on a new page: header,
+				// rows and haptic follow the settled page
+				// (the dots already tracked the finger).
+				guard let id, id != _page,
+				      pages.indices.contains(id) else { return }
+				_direction = id > _page ? 1 : -1
+				_page = id
+			}
+		} else {
+			TabView(selection: _pageBinding) {
+				ForEach(Array(pages.enumerated()),
+				        id: \.offset) { index, page in
+					_pageView(page,
+					          isActive: index == _page && _revealed)
+						.tag(index)
+				}
+			}
+			.tabViewStyle(.page(indexDisplayMode: .never))
+		}
 	}
 
 	private func _header(pages: [_Page]) -> some View {
@@ -1010,43 +1115,76 @@ private struct _WhatsNewPager: View, Equatable {
 	}
 
 	private func _dots(count: Int) -> some View {
-		HStack(spacing: 2) {
-			ForEach(0..<count, id: \.self) { index in
-				Button {
-					guard index != _page else { return }
-					_direction = index > _page ? 1 : -1
-					if _reduceMotion {
-						_page = index
-					} else {
-						withAnimation(.spring(
-							response: 0.5, dampingFraction: 0.86)) {
-							_page = index
-						}
+		_PagerDotsHost(model: _dotsModel) { fractional, isLive in
+			// Live while swiping: each dot's stretch and
+			// brightness follow how close the fractional
+			// page is to it, so the capsule glides and
+			// hands over mid-swipe instead of jumping
+			// when the page settles. Settled (or no
+			// geometry feed): the current page, springing
+			// between pages on a dot tap.
+			let position = isLive ? fractional : CGFloat(_page)
+			return HStack(spacing: 2) {
+				ForEach(0..<count, id: \.self) { index in
+					let closeness = max(0, 1 - abs(position - CGFloat(index)))
+					Button {
+						_jump(to: index)
+					} label: {
+						Capsule()
+							.fill(Color.primary.opacity(
+								0.25 + 0.6 * closeness))
+							.frame(width: 7 + 15 * closeness,
+							       height: 7)
+							// A real tap target around the
+							// small capsule — 7pt dots were
+							// nearly impossible to hit.
+							.frame(width: 30, height: 22)
+							.contentShape(Rectangle())
 					}
-				} label: {
-					Capsule()
-						.fill(Color.primary.opacity(
-							index == _page ? 0.85 : 0.25))
-						.frame(width: index == _page ? 22 : 7,
-						       height: 7)
-						// A real tap target around the small
-						// capsule — 7pt dots were nearly
-						// impossible to hit on purpose.
-						.frame(width: 30, height: 22)
-						.contentShape(Rectangle())
+					.buttonStyle(.plain)
+					.accessibilityLabel("Page \(index + 1) of \(count)")
+					.accessibilityAddTraits(
+						index == _page ? [.isSelected] : [])
 				}
-				.buttonStyle(.plain)
-				.accessibilityLabel("Page \(index + 1) of \(count)")
-				.accessibilityAddTraits(
-					index == _page ? [.isSelected] : [])
+			}
+			// Settled-page spring only; live values arrive
+			// per scroll tick and must not be re-animated.
+			.animation(_reduceMotion || isLive ? nil
+				: .spring(response: 0.45, dampingFraction: 0.82),
+				value: _page)
+			.padding(.vertical, _isLandscape ? 0 : 1)
+		}
+	}
+
+	/// Dot tap: jump the pager itself (animated scroll on
+	/// iOS 17+, TabView selection on iOS 16). The geometry
+	/// feed tracks the animated scroll, so the dots glide
+	/// with it; without the feed they spring on _page.
+	private func _jump(to index: Int) {
+		guard index != _page else { return }
+		_direction = index > _page ? 1 : -1
+		if _reduceMotion {
+			_dotsModel.invalidate()
+			_page = index
+			_scrollID = index
+		} else {
+			withAnimation(.spring(
+				response: 0.5, dampingFraction: 0.86)) {
+				_page = index
+				_scrollID = index
 			}
 		}
-		// The active capsule stretches and glides between
-		// pages instead of jumping width in one frame.
-		.animation(_reduceMotion ? nil
-			: .spring(response: 0.45, dampingFraction: 0.82),
-			value: _page)
-		.padding(.vertical, _isLandscape ? 0 : 1)
+	}
+}
+
+/// Observes the dots model in isolation: only this tiny
+/// host (and the dots it builds) re-renders while the
+/// pager is swiping, never the pages behind it.
+private struct _PagerDotsHost<Content: View>: View {
+	@ObservedObject var model: _PagerDotsModel
+	@ViewBuilder var content: (CGFloat, Bool) -> Content
+	var body: some View {
+		content(model.fractionalPage, model.isLive)
 	}
 }
 

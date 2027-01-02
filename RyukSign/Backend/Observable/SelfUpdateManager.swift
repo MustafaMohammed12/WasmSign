@@ -74,6 +74,8 @@ final class SelfUpdateManager: NSObject, ObservableObject {
 	@Published private(set) var latestSemver: SelfUpdateRelease?
 	@Published private(set) var available: SelfUpdateRelease?
 	@Published private(set) var isChecking = false
+	private var _checkGeneration = 0
+	private var _checkStartedAt: Date?
 	@Published var phase: SelfUpdatePhase = .idle
 	@Published var installProgress: Double = 0
 	@Published var prompted: SelfUpdateRelease?
@@ -477,9 +479,21 @@ content.body = "Update \(available.version) available"
 
 	@MainActor
 	func check(autoPrompt: Bool = false) async {
-		guard !isChecking else { return }
+		// A check frozen by iOS suspension mid-fetch must not
+		// block every later background check forever.
+		let stale = isChecking
+			&& (_checkStartedAt.map { Date().timeIntervalSince($0) > 600 } ?? true)
+		guard !isChecking || stale else { return }
 		isChecking = true
-		defer { isChecking = false }
+		_checkGeneration += 1
+		let generation = _checkGeneration
+		_checkStartedAt = Date()
+		defer {
+			if _checkGeneration == generation {
+				isChecking = false
+				_checkStartedAt = nil
+			}
+		}
 
 		do {
 			// Nil means GitHub answered 304 Not Modified: the

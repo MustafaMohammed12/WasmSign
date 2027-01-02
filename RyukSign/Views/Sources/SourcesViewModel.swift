@@ -340,6 +340,16 @@ final class SourcesViewModel: ObservableObject {
 	@MainActor
 	private func _performFetch(_ sourcesArray: [AltSource], key: Set<String>, force: Bool, batchSize: Int, forceURLs: Set<String> = []) async {
 		_beginLoad()
+		// Low-priority "background refresh" is only for a refresh
+		// running behind the FOREGROUND Home (never fight the
+		// scroll). In a real background wake (BGAppRefresh /
+		// keep-alive check) there is no scroll to protect and
+		// iOS gives ~30s: utility QoS + .background network
+		// service + low task priority there starved the fetch,
+		// the wake expired before the diff, and background
+		// notifications silently stopped. Real background =
+		// normal priority and width.
+		let appBackgrounded = UIApplication.shared.applicationState == .background
 
 		if backgroundTaskManager == nil, UIApplication.shared.applicationState != .background {
 			backgroundTaskManager = BackgroundTaskManager(
@@ -458,7 +468,7 @@ final class SourcesViewModel: ObservableObject {
 					toDecode.append(index)
 				}
 			}
-			let backgroundDecode = !sources.isEmpty
+			let backgroundDecode = !sources.isEmpty && !appBackgrounded
 			let width = backgroundDecode ? 6 : 12
 			await withTaskGroup(of: (index: Int, date: Date, repo: ASRepository)?.self) { group in
 				var cursor = 0
@@ -556,7 +566,8 @@ final class SourcesViewModel: ObservableObject {
 		// flooding radio/CPU under Home. Any missing/empty
 		// catalog keeps the wide fast path.
 		let allUsable = items.allSatisfy { working[$0.source]?.apps.isEmpty == false }
-		let width = allUsable ? 6 : max(batchSize, 12)
+		let lowPriorityRefresh = allUsable && !appBackgrounded
+		let width = lowPriorityRefresh ? 6 : max(batchSize, 12)
 		await withTaskGroup(of: (Int, ASRepository?).self) { group in
 			var cursor = 0
 			while cursor < min(width, uniqueIndices.count) {
@@ -568,13 +579,14 @@ final class SourcesViewModel: ObservableObject {
 				let isPremium = item.isPremium
 				let hasUsableCache = working[item.source]?.apps.isEmpty == false
 				let forceProbe = force || forceURLs.contains(url.absoluteString)
-				group.addTask(priority: allUsable ? .utility : .userInitiated) {
+				group.addTask(priority: lowPriorityRefresh ? .utility : .userInitiated) {
 					(index, await Self._fetchCatalog(
 						service: service, url: url, headers: headers,
 						isPremium: isPremium,
 						cacheURL: url,
 						hasUsableCache: hasUsableCache,
-						forceProbe: forceProbe
+						forceProbe: forceProbe,
+						appBackgrounded: appBackgrounded
 					))
 				}
 			}
@@ -588,13 +600,14 @@ final class SourcesViewModel: ObservableObject {
 					let isPremium = item.isPremium
 					let hasUsableCache = working[item.source]?.apps.isEmpty == false
 					let forceProbe = force || forceURLs.contains(url.absoluteString)
-					group.addTask(priority: allUsable ? .utility : .userInitiated) {
+					group.addTask(priority: lowPriorityRefresh ? .utility : .userInitiated) {
 						(index, await Self._fetchCatalog(
 							service: service, url: url, headers: headers,
 							isPremium: isPremium,
 							cacheURL: url,
 							hasUsableCache: hasUsableCache,
-							forceProbe: forceProbe
+							forceProbe: forceProbe,
+							appBackgrounded: appBackgrounded
 						))
 					}
 				}
@@ -672,7 +685,8 @@ final class SourcesViewModel: ObservableObject {
 		isPremium: Bool,
 		cacheURL: URL?,
 		hasUsableCache: Bool,
-		forceProbe: Bool = false
+		forceProbe: Bool = false,
+		appBackgrounded: Bool = false
 	) async -> ASRepository? {
 		// Built-in TryBox source: no catalog JSON exists to
 		// fetch, the catalog is synthesized and its updates
@@ -738,7 +752,7 @@ final class SourcesViewModel: ObservableObject {
 						}
 					}
 				},
-				background: hasUsableCache && !forceProbe
+				background: hasUsableCache && !forceProbe && !appBackgrounded
 			) { (result: RepositoryDataHandler) in
 				switch result {
 				case .success(let repo):

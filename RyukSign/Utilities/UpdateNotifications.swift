@@ -45,6 +45,16 @@ enum UpdateNotifications {
 	}
 
 	private static var _isChecking = false
+	private static var _checkGeneration = 0
+	private static var _checkStartedAt: Date?
+	/// A check frozen by iOS suspension mid-fetch (background
+	/// wake expired) must not block every later check forever:
+	/// after this long a new check takes over. The claim ledger
+	/// stops the old check double-notifying if it ever resumes.
+	private static let _staleCheckInterval: TimeInterval = 600
+	private static var _checkIsStale: Bool {
+		_isChecking && (_checkStartedAt.map { Date().timeIntervalSince($0) > _staleCheckInterval } ?? true)
+	}
 
 	nonisolated static var isEnabled: Bool {
 		UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
@@ -188,7 +198,7 @@ enum UpdateNotifications {
 	/// background check is already running, wait for it to finish,
 	/// then run a fresh forced check and report what was found.
 	static func checkNow() async -> CheckSummary {
-		while _isChecking {
+		while _isChecking, !_checkIsStale {
 			try? await Task.sleep(nanoseconds: 300_000_000)
 		}
 		return await check(forceRefresh: true)
@@ -200,11 +210,19 @@ enum UpdateNotifications {
 	/// so they only refetch stale sources instead of forcing every catalog.
 	@discardableResult
 	static func check(background: Bool = false, forceRefresh: Bool = false) async -> CheckSummary {
-		guard isEnabled, !_isChecking else {
+		guard isEnabled, !_isChecking || _checkIsStale else {
 			return CheckSummary(ran: false, authorized: false, libraryUpdates: AppUpdateChecker.shared.updates.count)
 		}
 		_isChecking = true
-		defer { _isChecking = false }
+		_checkGeneration += 1
+		let generation = _checkGeneration
+		_checkStartedAt = Date()
+		defer {
+			if _checkGeneration == generation {
+				_isChecking = false
+				_checkStartedAt = nil
+			}
+		}
 		UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: _lastCheckKey)
 
 		let authorized = await ensureAuthorization()
@@ -243,12 +261,12 @@ enum UpdateNotifications {
 		// ONE summary for the whole check: library, releases and
 		// watchlist overflow used to post up to three near-identical
 		// "more updates available" banners back to back.
-		var overflow = _notifyLibraryUpdates(notify: libraryEnabled && authorized)
-		overflow += _notifyNewReleases(notify: releasesEnabled && authorized)
-		_checkCertificates()
+		var overflow = await _notifyLibraryUpdates(notify: libraryEnabled && authorized)
+		overflow += await _notifyNewReleases(notify: releasesEnabled && authorized)
+		await _checkCertificates()
 		overflow += await WatchlistManager.shared.checkNow(postSummary: false)
 		if overflow > 0, authorized {
-			_post(
+			await _post(
 				id: "update.summary",
 				title: "Wasmio",
 				body: "\(overflow) more updates available",
@@ -264,7 +282,7 @@ enum UpdateNotifications {
 	/// Returns how many eligible updates overflowed the individual
 	/// cap; the caller folds them into the check's single summary.
 	@discardableResult
-	private static func _notifyLibraryUpdates(notify: Bool) -> Int {
+	private static func _notifyLibraryUpdates(notify: Bool) async -> Int {
 		// Ordered ledger: truncating a Set drops arbitrary entries,
 		// which could forget a recent update and re-notify it while
 		// it is still sitting in the updates list.
@@ -291,7 +309,7 @@ enum UpdateNotifications {
 			claimAppVersion(bundleID: $0.id, version: $0.best.version, fallbackName: $0.name)
 		}
 		for update in eligible.prefix(_maxIndividual) {
-			_post(
+			await _post(
 				id: appVersionNotificationID(bundleID: update.id, version: update.best.version, fallbackName: update.name),
 				title: update.name,
 				body: "Update \(update.best.version) available",
@@ -329,7 +347,7 @@ enum UpdateNotifications {
 
 	/// Returns overflow past the individual cap for the single summary.
 	@discardableResult
-	private static func _notifyNewReleases(notify: Bool) -> Int {
+	private static func _notifyNewReleases(notify: Bool) async -> Int {
 		var current: [String: String] = [:]
 		var details: [String: _Release] = [:]
 
@@ -410,7 +428,7 @@ enum UpdateNotifications {
 			}
 
 		for release in fresh.prefix(_maxIndividual) {
-			_post(
+			await _post(
 				id: appVersionNotificationID(bundleID: release.bundleID, version: release.version, fallbackName: release.appName),
 				title: release.appName,
 				body: "Update \(release.version) available",
@@ -435,7 +453,7 @@ enum UpdateNotifications {
 
 	// MARK: - Certificates
 
-	private static func _checkCertificates() {
+	private static func _checkCertificates() async {
 		// Kick off revocation (OCSP) checks; results land in cert.revoked
 		// and are picked up here on this or the next pass.
 		for cert in Storage.shared.getAllCertificates() where !cert.revoked {
@@ -451,7 +469,7 @@ enum UpdateNotifications {
 			let name = cert.nickname
 				?? Storage.shared.getFile(.provision, from: cert).flatMap { CertificateReader($0).decoded?.Name }
 				?? .localized("Your certificate")
-			_post(
+			await _post(
 				id: "certificate-revoked.\(uuid)",
 				title: "Wasmio",
 				body: "Certificate revoked: \(name)",
@@ -464,9 +482,17 @@ enum UpdateNotifications {
 
 	// MARK: - Posting
 
+	/// Awaited by the check, never fire-and-forget: the old
+	/// spawned Task decorated the icon (a network download)
+	/// after check() had already returned, so a background
+	/// wake could complete and iOS suspend the app before
+	/// the notification was ever added — while the claim /
+	/// baseline had already advanced, so it never re-alerted.
+	/// In the background the icon thumbnail is skipped
+	/// entirely; the alert itself is what matters there.
 	private static func _post(id: String, title: String, body: String,
 							  iconURL: URL? = nil, bundleID: String? = nil,
-							  kind: NotificationRouter.Kind, route: NotificationRouter.Route) {
+							  kind: NotificationRouter.Kind, route: NotificationRouter.Route) async {
 		let content = UNMutableNotificationContent()
 		content.title = title
 		content.body = body
@@ -474,12 +500,15 @@ enum UpdateNotifications {
 		NotificationRouter.configure(content, kind: kind, route: route)
 		// Icon badge always equals the Home bell count.
 		content.badge = NSNumber(value: GeneralUpdatesModel.shared.badgeCount)
-		Task {
-			let decorated = await NotificationAppIcon.decorate(
+		let decorated: UNNotificationContent
+		if UIApplication.shared.applicationState == .active {
+			decorated = await NotificationAppIcon.decorate(
 				content, appName: title, bundleID: bundleID, iconURL: iconURL)
-			try? await UNUserNotificationCenter.current().add(
-				UNNotificationRequest(identifier: id, content: decorated, trigger: nil))
+		} else {
+			decorated = content
 		}
+		try? await UNUserNotificationCenter.current().add(
+			UNNotificationRequest(identifier: id, content: decorated, trigger: nil))
 	}
 }
 

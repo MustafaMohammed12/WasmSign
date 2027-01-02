@@ -58,9 +58,6 @@ struct DownloadMenu: View {
 		min(0.97, 0.92 + GlassTransparency.surfaceFrost(_clarity) * 0.12)
 	}
 
-	/// Mockup footer strip: the drag-anywhere hint.
-	private let _footerHeight: CGFloat = 36
-
 	private var _summary: DownloadProgressSummary { _model.summary }
 	private var _isPaused: Bool { _summary.phase == .paused }
 	private var _isIdle: Bool { _manager.downloads.isEmpty && _manager.failedDownloads.isEmpty }
@@ -73,7 +70,7 @@ struct DownloadMenu: View {
 		let cap = _isLandscape ? max(220, screen - _tabBarClearance - 58) : screen * 0.68
 		guard _fitsContent else { return cap }
 		let recent = _manager.recent.isEmpty ? 0 : _sectionHeight + _rowHeight * CGFloat(_manager.recent.count)
-		let fitted = _headerHeight + _rowHeight * CGFloat(_manager.downloads.count) + recent + _footerHeight
+		let fitted = _headerHeight + _rowHeight * CGFloat(_manager.downloads.count) + recent
 		// Never shorter than header + one row, never taller
 		// than the screen leaves above the safe area; the
 		// list scrolls for anything beyond that.
@@ -81,7 +78,7 @@ struct DownloadMenu: View {
 		// tab-bar clearance always fit the presented frame;
 		// a taller report was clipped by the frame and the
 		// fixed-height card overflowed over the tab bar.
-		return min(max(fitted, _headerHeight + _rowHeight + _footerHeight), cap)
+		return min(max(fitted, _headerHeight + _rowHeight), cap)
 	}
 
 	private var _status: String {
@@ -95,7 +92,6 @@ struct DownloadMenu: View {
 		VStack(spacing: 0) {
 			_header.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _headerHeight = $0 }
 			_list
-			_footer
 		}
 		.frame(height: _height)
 		.background {
@@ -196,26 +192,6 @@ struct DownloadMenu: View {
 		.padding(.horizontal, 16)
 		.padding(.top, 20)
 		.padding(.bottom, 6)
-	}
-
-	/// Mockup footer: says the card can be dragged
-	/// anywhere, with the move glyph. The drag itself
-	/// lives in the presenter (`BottomCardController`),
-	/// which moves the whole card by finger and leaves
-	/// it where it is dropped, clamped on screen.
-	private var _footer: some View {
-		HStack(spacing: 8) {
-			Text(verbatim: .localized("Drag anywhere to move"))
-				.font(.wasm(.footnote).weight(.semibold))
-				.foregroundStyle(Color.primary.opacity(0.82))
-			Spacer(minLength: 0)
-			Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
-				.font(.wasm(.footnote).weight(.bold))
-				.foregroundStyle(Color.teal)
-		}
-		.padding(.horizontal, 16)
-		.frame(height: _footerHeight)
-		.accessibilityHidden(true)
 	}
 
 	@ViewBuilder
