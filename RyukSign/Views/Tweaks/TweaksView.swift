@@ -58,6 +58,8 @@ struct TweakLibraryList: View {
 	@State private var _sheet: Sheet?
 	@State private var _alert: ActiveAlert?
 	@State private var _folderNameField = ""
+	@State private var _linkField = ""
+	@State private var _isDownloadingFromLink = false
 	@State private var _openFolder: UUID?
 	@State private var _pullRefresh = HomePullRefreshModel()
 	@Environment(\.horizontalSizeClass) private var _sizeClass
@@ -84,12 +86,14 @@ struct TweakLibraryList: View {
 		case newFolder
 		case renameFolder(UUID)
 		case confirmImport([URL])
+		case downloadLink
 
 		var id: String {
 			switch self {
 			case .newFolder: 			return "newFolder"
 			case .renameFolder(let id): return "rename-\(id)"
 			case .confirmImport: 		return "confirmImport"
+			case .downloadLink: 		return "downloadLink"
 			}
 		}
 	}
@@ -176,6 +180,7 @@ struct TweakLibraryList: View {
 		switch _alert {
 		case .renameFolder: 	return .localized("Rename Folder")
 		case .confirmImport: 	return .localized("Import Tweaks?")
+		case .downloadLink: 	return .localized("Download from Link")
 		case .newFolder, .none: return .localized("New Folder")
 		}
 	}
@@ -190,6 +195,13 @@ struct TweakLibraryList: View {
 		case .confirmImport(let urls):
 			Button(String.localized("Cancel"), role: .cancel) {}
 			Button(String.localized("Import %lld", arguments: urls.count)) { _importFiles(urls) }
+		case .downloadLink:
+			TextField(String.localized("URL"), text: $_linkField)
+				.keyboardType(.URL)
+				.textInputAutocapitalization(.never)
+				.autocorrectionDisabled()
+			Button(String.localized("Cancel"), role: .cancel) { _linkField = "" }
+			Button(String.localized("Download")) { _startLinkDownload() }
 		case .none:
 			EmptyView()
 		}
@@ -200,6 +212,8 @@ struct TweakLibraryList: View {
 		switch _alert {
 		case .confirmImport(let urls):
 			Text(verbatim: .localized("Add %lld files to your Tweak Manager?", arguments: urls.count))
+		case .downloadLink:
+			Text(verbatim: .localized("Paste a direct .deb or .dylib link."))
 		default:
 			EmptyView()
 		}
@@ -243,6 +257,118 @@ struct TweakLibraryList: View {
 			guard let url = urls.first else { return }
 			_show(.ipaExtract(url))
 		}
+	}
+
+	private func _askDownloadLink() {
+		// A copied link is almost always the one being added.
+		if _linkField.isEmpty,
+		   let copied = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+		   let url = URL(string: copied),
+		   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+		   url.host != nil {
+			_linkField = copied
+		}
+		_show(.downloadLink)
+	}
+
+	private func _startLinkDownload() {
+		guard !_isDownloadingFromLink else { return }
+		let raw = _linkField.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard let url = URL(string: raw),
+			  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+			  url.host != nil else {
+			Toast.error(String.localized("Invalid URL"))
+			return
+		}
+		_linkField = ""
+		_isDownloadingFromLink = true
+		Toast.info(String.localized("Downloading tweak…"), systemImage: "arrow.down.circle")
+		Task { await _downloadTweak(from: url) }
+	}
+
+	@MainActor
+	private func _downloadTweak(from url: URL) async {
+		defer { _isDownloadingFromLink = false }
+		do {
+			var request = URLRequest(url: url)
+			request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+			request.timeoutInterval = 180
+			let (tmp, response) = try await URLSession.shared.download(for: request)
+			guard let http = response as? HTTPURLResponse,
+				  (200..<300).contains(http.statusCode) else {
+				try? FileManager.default.removeItem(at: tmp)
+				Toast.error(String.localized("Download failed"), duration: .sticky)
+				return
+			}
+
+			// The real file name can come from the server
+			// (Content-Disposition) or the final URL after
+			// redirects; the pasted link is the last resort.
+			let suggested = response.suggestedFilename
+				?? response.url?.lastPathComponent
+				?? url.lastPathComponent
+			let cleanName = URL(fileURLWithPath: suggested.removingPercentEncoding ?? suggested)
+				.lastPathComponent
+				.replacingOccurrences(of: "/", with: "-")
+			guard let fileName = _tweakFileName(cleanName, downloadedAt: tmp) else {
+				try? FileManager.default.removeItem(at: tmp)
+				Toast.error(
+					String.localized("That link didn't return a .deb or .dylib file"),
+					duration: .sticky
+				)
+				return
+			}
+
+			let destDir = FileManager.default.temporaryDirectory
+				.appendingPathComponent(UUID().uuidString, isDirectory: true)
+			let dest = destDir.appendingPathComponent(fileName)
+			do {
+				try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+				try FileManager.default.moveItem(at: tmp, to: dest)
+			} catch {
+				try? FileManager.default.removeItem(at: tmp)
+				try? FileManager.default.removeItem(at: destDir)
+				throw error
+			}
+			defer { try? FileManager.default.removeItem(at: destDir) }
+			_importFiles([dest])
+		} catch {
+			Toast.error(error.localizedDescription, duration: .sticky)
+		}
+	}
+
+	/// Trusts the extension only when the bytes agree, so an
+	/// HTML sign-in/error page saved as ".deb" never lands in
+	/// the library. A link with no usable extension is named
+	/// from the file itself (.deb archive / Mach-O dylib).
+	private func _tweakFileName(_ suggested: String, downloadedAt file: URL) -> String? {
+		guard let handle = try? FileHandle(forReadingFrom: file),
+			  let head = try? handle.read(upToCount: 8),
+			  !head.isEmpty else { return nil }
+		try? handle.close()
+
+		let isDeb = head.starts(with: Array("!<arch>\n".utf8))
+		let machO: [[UInt8]] = [
+			[0xFE, 0xED, 0xFA, 0xCE], [0xCE, 0xFA, 0xED, 0xFE],
+			[0xFE, 0xED, 0xFA, 0xCF], [0xCF, 0xFA, 0xED, 0xFE],
+			[0xCA, 0xFE, 0xBA, 0xBE], [0xBE, 0xBA, 0xFE, 0xCA],
+			[0xCA, 0xFE, 0xBA, 0xBF], [0xBF, 0xBA, 0xFE, 0xCA]
+		]
+		let isDylib = machO.contains { head.starts(with: $0) }
+		guard isDeb || isDylib else { return nil }
+		let realExt = isDeb ? "deb" : "dylib"
+
+		let nameURL = URL(fileURLWithPath: suggested)
+		let ext = nameURL.pathExtension.lowercased()
+		if ext == realExt {
+			let base = nameURL.deletingPathExtension().lastPathComponent
+			return base.isEmpty ? "Tweak.\(realExt)" : suggested
+		}
+		// Wrong or missing extension: keep a readable base
+		// name when there is one, name it by its real type.
+		let base = (ext.isEmpty ? suggested : nameURL.deletingPathExtension().lastPathComponent)
+			.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+		return "\(base.isEmpty ? "Tweak" : base).\(realExt)"
 	}
 
 	private func _importFiles(_ urls: [URL]) {
@@ -339,6 +465,8 @@ extension TweakLibraryList {
 			ToolbarItem(placement: .topBarTrailing) {
 				Menu {
 					Button(String.localized("Import File"), systemImage: "doc.badge.plus", action: _pickImport)
+					Button(String.localized("Download from Link"), systemImage: "link", action: _askDownloadLink)
+						.disabled(_isDownloadingFromLink)
 					Button(String.localized("Extract from IPA"), systemImage: "shippingbox", action: _pickIPA)
 					Button(String.localized("Extract from Library App"), systemImage: "square.grid.2x2") { _show(.extractLibrary) }
 					Divider()
