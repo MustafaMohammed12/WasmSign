@@ -143,14 +143,15 @@ struct LibraryCellView: View {
 		LibraryRowStyle(rawValue: _rowStyleRaw) ?? .clean
 	}
 
-	private func _refreshInstalled() {
+	private func _refreshInstalled(forceFresh: Bool = false) {
 		// Off-main, coalesced: asking LaunchServices here
 		// synchronously from every visible cell on
 		// didBecomeActive was the resume hang. Last state
 		// stays on screen until the answer lands.
 		let uuid = app.uuid
 		AppOpener.refreshInstalled(
-			anyOf: [app.identifier, app.originalIdentifier].compactMap { $0 }
+			anyOf: [app.identifier, app.originalIdentifier].compactMap { $0 },
+			forceFresh: forceFresh
 		) { installed in
 			if app.uuid == uuid { _isInstalled = installed }
 		}
@@ -285,7 +286,7 @@ struct LibraryCellView: View {
 		.onChange(of: update?.id) { _ in _syncUpdateDownload() }
 		.onReceive(DownloadManager.shared.$downloads.dropFirst()) { _ in _syncUpdateDownload() }
 		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-			_refreshInstalled()
+			_refreshInstalled(forceFresh: true)
 		}
 		.swipeActions(edge: .trailing) {
 			if !isEditing {

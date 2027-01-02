@@ -79,11 +79,20 @@ struct DownloadButtonView: View {
 				hasAppeared = true
 			}
 		}
+		.onChange(of: app.currentUniqueId) { _ in
+			// A reused cell/detail must never keep the
+			// previous app's OPEN or its Library entries.
+			installedApp = nil
+			matchingEntries = []
+			isActuallyInstalled = false
+			isCheckingInstalled = true
+			checkIfInstalled(forceFresh: true)
+		}
 		.onChange(of: _updateChecker.libraryRevision) { _ in
-			checkIfInstalled()
+			checkIfInstalled(forceFresh: true)
 		}
 		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-			checkIfInstalled()
+			checkIfInstalled(forceFresh: true)
 		}
 		.alert(String.localized("Couldn't open that app"), isPresented: Binding(get: { openFailure != nil }, set: { if !$0 { openFailure = nil } })) {
 			Button(String.localized("OK"), role: .cancel) {}
@@ -103,7 +112,13 @@ struct DownloadButtonView: View {
 		Button {
 			NBHaptic.tap()
 			AppOpener.open(entries: matchingEntries, extraIDs: [app.id ?? ""]) { failure in
-				if let failure { openFailure = failure.message }
+				if let failure {
+					openFailure = failure.message
+					// Stale OPEN (app removed since the
+					// check): re-ask iOS so the pill flips
+					// back instead of failing forever.
+					checkIfInstalled(forceFresh: true)
+				}
 			}
 		} label: {
 			Text(verbatim: .localized("OPEN"))
@@ -133,8 +148,8 @@ struct DownloadButtonView: View {
 		downloadManager.startDownload(for: app, from: SourcesViewModel.shared.sourceID(for: source))
 	}
 
-	private func checkIfInstalled() {
-        isCheckingInstalled = true
+	private func checkIfInstalled(forceFresh: Bool = false) {
+		let key = app.currentUniqueId
 
         let appBundleId = app.id ?? ""
         let appNameLower = app.currentName.lowercased()
@@ -198,11 +213,13 @@ struct DownloadButtonView: View {
         if !appBundleId.isEmpty, !ids.contains(appBundleId) { ids.append(appBundleId) }
         // Off-main/coalesced: synchronous LS asks from every
         // visible cell on foreground return froze resume.
-        AppOpener.refreshInstalled(anyOf: ids) { installed in
+        AppOpener.refreshInstalled(anyOf: ids, forceFresh: forceFresh) { installed in
+			// Late answer for a previous app must not
+			// paint this pill OPEN/GET.
+			guard key == app.currentUniqueId else { return }
             isActuallyInstalled = installed
+			isCheckingInstalled = false
         }
-
-        isCheckingInstalled = false
     }
 }
 

@@ -1413,6 +1413,87 @@ struct HomeView: View {
 	private static func _heroBundleKey(_ entry: Entry) -> String {
 		(entry.app.id ?? entry.appKey).lowercased()
 	}
+	/// Which chosen hero source an entry counts for, or
+	/// nil when it is not from a chosen source at all.
+	/// Empty selection = every source, grouped by its own
+	/// key. The picker stores repo id (or name), which is
+	/// the entry's sourceKey; sourceID is the legacy
+	/// spelling older selections may carry, and Arcade
+	/// Games may be stored under its name. Grouping by
+	/// the MATCHED picked key (not whichever field hit)
+	/// means one chosen source is one group however its
+	/// entries spell it, so it can never take two shares.
+	private static func _heroSourceGroup(
+		_ entry: Entry, picked: Set<String>
+	) -> String? {
+		if picked.isEmpty { return entry.sourceKey }
+		if picked.contains(entry.sourceKey) { return entry.sourceKey }
+		if let sourceID = entry.sourceID, picked.contains(sourceID) {
+			return sourceID
+		}
+		if entry.sourceKey == BuiltInSources.gamesIdentifier,
+		   picked.contains(BuiltInSources.gamesName) {
+			return BuiltInSources.gamesIdentifier
+		}
+		return nil
+	}
+	/// The hero takes from the chosen sources EQUALLY:
+	/// round-robin, one newest app per source per round,
+	/// sources ordered by their newest app (so the first
+	/// card is still the newest release overall), each
+	/// source's own apps newest first. Three chosen
+	/// sources fill ten as 4/3/3 interleaved — never one
+	/// prolific source taking all ten while the others
+	/// show nothing. A source with fewer apps simply
+	/// runs out and the rest fill the remaining slots;
+	/// a duplicate app (same bundle in two chosen
+	/// sources) shows once and does not eat the second
+	/// source's turn — its next app takes that slot.
+	static func _balancedHero(
+		_ dated: [(entry: Entry, date: Date)],
+		picked: Set<String>, limit: Int
+	) -> [Entry] {
+		var groups: [String: [(entry: Entry, date: Date)]] = [:]
+		for item in dated {
+			guard let group = _heroSourceGroup(item.entry, picked: picked)
+			else { continue }
+			groups[group, default: []].append(item)
+		}
+		var queues: [[(entry: Entry, date: Date)]] = groups
+			.map { key, items in
+				(key, items.sorted {
+					if $0.date != $1.date { return $0.date > $1.date }
+					return $0.entry.id < $1.entry.id
+				})
+			}
+			.sorted {
+				let a = $0.1.first?.date ?? .distantPast
+				let b = $1.1.first?.date ?? .distantPast
+				if a != b { return a > b }
+				return $0.0 < $1.0
+			}
+			.map { $0.1 }
+		var seen = Set<String>()
+		var out: [Entry] = []
+		var progressed = true
+		while out.count < limit, progressed {
+			progressed = false
+			for index in queues.indices {
+				if out.count >= limit { break }
+				// Skip duplicates without consuming the
+				// source's turn in this round.
+				while let next = queues[index].first,
+					  !seen.insert(_heroBundleKey(next.entry)).inserted {
+					queues[index].removeFirst()
+				}
+				guard let next = queues[index].first else { continue }
+				queues[index].removeFirst()
+				out.append(next.entry)
+				progressed = true
+			}
+		}
+		return out
+	}
 	/// Everything the hero picture can come from, as one
 	/// comparable string (see _HeroPoolCache.heroArtwork).
 	private static func _heroArtworkSignature(_ entry: Entry) -> String {
@@ -1421,19 +1502,23 @@ struct HomeView: View {
 				.map(\.absoluteString).joined(separator: ",")
 			+ "|" + (entry.source.headerURL?.absoluteString ?? "")
 	}
-	/// The hero is exactly the latest, newest apps from
-	/// the sources the user chose: newest release first,
-	/// one copy per app, ten at a time. No diversity
-	/// scoring, no featured/artwork boost, no seen-app
-	/// demotion, and no rotation into older batches —
-	/// when a chosen source publishes something newer,
-	/// it leads the hero at the next gated swap (the
-	/// 5-minute refresh or an explicit user action —
-	/// never on a stray publish; see `_HeroTop10Gate`).
+	/// The hero is the latest, newest apps from the
+	/// sources the user chose, taken from them EQUALLY
+	/// (see `_balancedHero`): round-robin one per source,
+	/// newest first inside each source, one copy per
+	/// app, ten at a time. No featured/artwork boost, no
+	/// seen-app demotion, and no rotation into older
+	/// batches — when a chosen source publishes
+	/// something newer, it leads the hero at the next
+	/// gated swap (the 5-minute refresh or an explicit
+	/// user action — never on a stray publish; see
+	/// `_HeroTop10Gate`).
 	/// Display-side
 	/// as well as rebuild-side, so a restored snapshot
 	/// built under an older selection/order can never
-	/// show an unchosen or out-of-order app. A chosen
+	/// show an unchosen or out-of-order app, and hiding
+	/// an app refills its slot from the same source's
+	/// next app in the balanced pool. A chosen
 	/// selection with no matching apps shows no hero,
 	/// never a fallback to unchosen sources.
 	private var _heroPool: [Entry] {
@@ -1460,23 +1545,13 @@ struct HomeView: View {
 			return cache.result
 		}
 		let picked = _heroPicked
-		let candidates = _visible(hero).filter {
-			picked.isEmpty
-				|| picked.contains($0.sourceKey)
-				|| ($0.sourceID.map { picked.contains($0) } ?? false)
+		// _balancedHero drops anything not from a chosen
+		// source (Arcade's name spelling included) and
+		// shares the ten slots equally between them.
+		let dated = _visible(hero).map {
+			(entry: $0, date: Self._heroLatestDate($0))
 		}
-		let dated = candidates.map { (entry: $0, date: Self._heroLatestDate($0)) }
-		let sorted = dated.sorted {
-			if $0.date != $1.date { return $0.date > $1.date }
-			return $0.entry.id < $1.entry.id
-		}.map(\.entry)
-		var seen = Set<String>()
-		var out: [Entry] = []
-		for entry in sorted
-		where seen.insert(Self._heroBundleKey(entry)).inserted {
-			out.append(entry)
-			if out.count >= 10 { break }
-		}
+		let out = Self._balancedHero(dated, picked: picked, limit: 10)
 		cache.heroIDs = hero.map(\.id)
 		cache.heroIcons = hero.map { $0.app.iconURL?.absoluteString }
 		cache.heroVersions = hero.map(\.version)
@@ -1568,12 +1643,135 @@ struct HomeView: View {
 			|| (entry.sourceID.map { picked.contains($0) } ?? false)
 			|| !picked.isDisjoint(with: entry.originSourceKeys)
 	}
+	/// Which chosen Top 10 source(s) an entry counts for.
+	/// Apps entries belong to exactly one source (the
+	/// picker key wins over the legacy source-id spelling,
+	/// and Arcade's id/name spellings are one source, so a
+	/// source can never take two shares). Games entries
+	/// paint from the Arcade aggregate, so with original
+	/// sources chosen a game counts for every chosen
+	/// origin carrying it; Arcade itself, when chosen
+	/// beside originals, counts only games outside those
+	/// originals, so its share is distinct instead of
+	/// double-counting theirs. The round-robin below
+	/// shows a shared game once while each chosen source
+	/// still gets its turn.
+	private static func _top10SourceGroups(
+		_ entry: Entry, picked: Set<String>,
+		allowOrigins: Bool = false
+	) -> [String] {
+		guard !picked.isEmpty else { return [] }
+		let arcadeChosen = picked.contains(BuiltInSources.gamesIdentifier)
+			|| picked.contains(BuiltInSources.gamesName)
+		if allowOrigins {
+			var groups = entry.originSourceKeys
+				.filter { picked.contains($0) }
+			if groups.isEmpty, arcadeChosen,
+			   entry.sourceKey == BuiltInSources.gamesIdentifier {
+				groups.append(BuiltInSources.gamesIdentifier)
+			}
+			if groups.isEmpty, !arcadeChosen {
+				// Snapshot/older pool without origin keys:
+				// fall back to the entry's own identity so
+				// the display filter and balance agree.
+				if picked.contains(entry.sourceKey) {
+					groups = [entry.sourceKey]
+				} else if let sourceID = entry.sourceID,
+							  picked.contains(sourceID) {
+					groups = [sourceID]
+				}
+			}
+			return groups
+		}
+		if entry.sourceKey == BuiltInSources.gamesIdentifier {
+			return arcadeChosen ? [BuiltInSources.gamesIdentifier] : []
+		}
+		if picked.contains(entry.sourceKey) { return [entry.sourceKey] }
+		if let sourceID = entry.sourceID, picked.contains(sourceID) {
+			return [sourceID]
+		}
+		return []
+	}
+	/// Top 10 takes from the chosen sources EQUALLY, the
+	/// same rule as the hero: round-robin, one app per
+	/// chosen source per round (three sources fill ten as
+	/// 4/3/3 interleaved), each source's own apps in the
+	/// ranked order given (downloads/chart/newest for
+	/// Apps, rating/recency for Games), queues ordered by
+	/// their lead app's rank so the strongest lead still
+	/// opens the row. A source with fewer apps runs out
+	/// and the rest fill in; the same app carried by two
+	/// chosen sources shows once and does not eat the
+	/// second source's turn. No selection keeps the
+	/// caller's global order untouched.
+	static func _balancedTop10(
+		_ ranked: [Entry], picked: Set<String>, limit: Int,
+		allowOrigins: Bool = false
+	) -> [Entry] {
+		guard !picked.isEmpty else {
+			return Array(ranked.prefix(limit))
+		}
+		var queues: [String: [Entry]] = [:]
+		var leadRank: [String: Int] = [:]
+		for (index, entry) in ranked.enumerated() {
+			for group in _top10SourceGroups(
+				entry, picked: picked, allowOrigins: allowOrigins) {
+				if leadRank[group] == nil { leadRank[group] = index }
+				queues[group, default: []].append(entry)
+			}
+		}
+		var ordered = queues
+			.map { (key: $0.key, queue: $0.value) }
+			.sorted {
+				let a = leadRank[$0.key] ?? .max
+				let b = leadRank[$1.key] ?? .max
+				if a != b { return a < b }
+				return $0.key < $1.key
+			}
+			.map { $0.queue }
+		var seenBundles = Set<String>()
+		var seenNames = Set<String>()
+		var out: [Entry] = []
+		var progressed = true
+		while out.count < limit, progressed {
+			progressed = false
+			for index in ordered.indices {
+				if out.count >= limit { break }
+				// Skip duplicates without consuming the
+				// source's turn in this round.
+				while let next = ordered[index].first {
+					let bundle = _heroBundleKey(next)
+					let name = next.normalizedName
+					guard seenBundles.contains(bundle)
+						|| (!name.isEmpty && seenNames.contains(name))
+					else { break }
+					seenBundles.insert(bundle)
+					if !name.isEmpty { seenNames.insert(name) }
+					ordered[index].removeFirst()
+				}
+				guard let next = ordered[index].first else { continue }
+				ordered[index].removeFirst()
+				seenBundles.insert(_heroBundleKey(next))
+				if !next.normalizedName.isEmpty {
+					seenNames.insert(next.normalizedName)
+				}
+				out.append(next)
+				progressed = true
+			}
+		}
+		return out
+	}
 	/// Display filter as a safety belt over the rebuild
 	/// filter: a restored snapshot built under a previous
 	/// selection can never show apps from unchosen sources
-	/// while the live rebuild is still running.
+	/// while the live rebuild is still running. Balancing
+	/// here too means a snapshot pool built before the
+	/// equal-share rule (or with an app just hidden) still
+	/// paints 4/3/3 instead of one source's run.
 	private var _top10: [Entry] {
-		_visible(_sections.top10.filter { _inTop10Sources($0) }, limit: 10)
+		Self._balancedTop10(
+			_visible(_sections.top10.filter { _inTop10Sources($0) }),
+			picked: _top10Picked, limit: 10)
 	}
 	/// Top 10 Games: the strict Arcade Games aggregate
 	/// only (hard-veto classifier in BuiltInSources, so
@@ -1584,14 +1782,20 @@ struct HomeView: View {
 	/// display filter is the safety belt for snapshots
 	/// built under a previous Games selection.
 	private var _top10Games: [Entry] {
-		_visible(_sections.top10Games.filter {
-			_inTop10GamesSources($0)
-		}, limit: 10)
+		Self._balancedTop10(
+			_visible(_sections.top10Games.filter {
+				_inTop10GamesSources($0)
+			}),
+			picked: _top10GamesPicked, limit: 10,
+			allowOrigins: true)
 	}
 	private var _top10GamesAll: [Entry] {
-		_visible(_sections.top10Games.filter {
-			_inTop10GamesSources($0)
-		}, limit: 30)
+		Self._balancedTop10(
+			_visible(_sections.top10Games.filter {
+				_inTop10GamesSources($0)
+			}),
+			picked: _top10GamesPicked, limit: 30,
+			allowOrigins: true)
 	}
 	private var _topApps: [Entry] {
 		_visible(_category.flatMap { _sections.topByCategory[$0] } ?? _sections.topAll, limit: 10)
@@ -1997,11 +2201,13 @@ struct HomeView: View {
 				if $0.date != $1.date { return $0.date > $1.date }
 				return $0.id < $1.id
 			}
-			// Hero: exactly the latest, newest apps from the
-			// chosen hero sources — newest release first, one
-			// copy per app, ten at a time. Nothing else ranks
-			// here: no featured/artwork/diversity scoring and
-			// no seen-app demotion, so the first hero card is
+			// Hero: the latest, newest apps from the chosen
+			// hero sources, taken from them EQUALLY —
+			// round-robin one per source (see
+			// `_balancedHero`), newest first inside each
+			// source, one copy per app. Nothing else ranks
+			// here: no featured/artwork scoring and no
+			// seen-app demotion, so the first hero card is
 			// always the newest release those sources carry.
 			// (Category helpers below serve Games to Try.)
 			let gameGenres: Set<String> = [
@@ -2060,15 +2266,18 @@ struct HomeView: View {
 				// collected, so this stays light over a huge
 				// catalog. Both the picker key and the stored
 				// source id are kept, matching Apps filtering.
-				// Origins only matter when Top 10 Games is
-				// filtered to chosen original sources. The
-				// common case (no pick, or Arcade itself)
-				// used to scan every catalog entry and build
-				// an identity string for each on every Home
-				// rebuild — pure hero/Home heaviness.
-				let needsOrigins = !top10GamesPicked.isEmpty
-					&& !top10GamesPicked.contains(BuiltInSources.gamesIdentifier)
-					&& !top10GamesPicked.contains(BuiltInSources.gamesName)
+				// Origins only matter when Top 10 Games has
+				// chosen original sources — including beside
+				// Arcade itself, where each chosen source
+				// still gets an equal share. The common case
+				// (no pick, or Arcade alone) used to scan
+				// every catalog entry and build an identity
+				// string for each on every Home rebuild —
+				// pure hero/Home heaviness.
+				let needsOrigins = top10GamesPicked.contains {
+					$0 != BuiltInSources.gamesIdentifier
+						&& $0 != BuiltInSources.gamesName
+				}
 				let arcadeIdentities = needsOrigins
 					? Set(arcadeRepo.apps.map(arcadeIdentity)) : []
 				var arcadeOrigins: [String: Set<String>] = [:]
@@ -2090,29 +2299,56 @@ struct HomeView: View {
 								? arcadeIdentity($0) : "") }
 					.sorted { $0.date > $1.date }
 				// Newest 300 overall (hero), plus — when Games
-				// sources are chosen — the newest 300 from those
-				// sources, so a chosen source whose games are
-				// older than the global newest 300 still fills
-				// its row. Union, deduped by listing identity.
+				// sources are chosen — up to the newest 100
+				// PER chosen source, so a chosen source whose
+				// games are older than the global newest 300
+				// still fills its equal share, and one prolific
+				// chosen source cannot crowd the others out of
+				// the candidate pool before balancing even
+				// starts. Union, deduped by listing identity.
 				var arcadeApps = Array(arcadeSorted.prefix(300))
-				if !top10GamesPicked.isEmpty,
-				   !top10GamesPicked.contains(BuiltInSources.gamesIdentifier),
-				   !top10GamesPicked.contains(BuiltInSources.gamesName) {
+				if needsOrigins {
+					func chosenGroups(
+						origins: Set<String>
+					) -> [String] {
+						var groups = origins.filter {
+							top10GamesPicked.contains($0)
+						}
+						if groups.isEmpty,
+						   top10GamesPicked.contains(
+							BuiltInSources.gamesIdentifier)
+							|| top10GamesPicked.contains(
+								BuiltInSources.gamesName) {
+							groups.insert(BuiltInSources.gamesIdentifier)
+						}
+						return Array(groups)
+					}
+					var groupCounts: [String: Int] = [:]
+					for dated in arcadeApps {
+						for group in chosenGroups(
+							origins: arcadeOrigins[dated.identity] ?? []) {
+							groupCounts[group, default: 0] += 1
+						}
+					}
 					var seenListings = Set(arcadeApps.map {
 						$0.identity + "|"
 							+ ($0.app.currentDownloadUrl?.absoluteString ?? "")
 							+ "|" + ($0.app.currentVersion ?? "")
 					})
 					for dated in arcadeSorted where arcadeApps.count < 600 {
-						let origins = arcadeOrigins[dated.identity] ?? []
-						guard !top10GamesPicked.isDisjoint(with: origins)
-						else { continue }
+						let groups = chosenGroups(
+							origins: arcadeOrigins[dated.identity] ?? [])
+						guard groups.contains(where: {
+							(groupCounts[$0] ?? 0) < 100
+						}) else { continue }
 						let listing = dated.identity + "|"
 							+ (dated.app.currentDownloadUrl?.absoluteString ?? "")
 							+ "|" + (dated.app.currentVersion ?? "")
 						guard seenListings.insert(listing).inserted else { continue }
 						arcadeApps.append(dated)
-						if arcadeApps.count >= 600 { break }
+						for group in groups {
+							groupCounts[group, default: 0] += 1
+						}
 					}
 				}
 				for dated in arcadeApps {
@@ -2157,25 +2393,17 @@ struct HomeView: View {
 			let arcadeForHero = (heroPicked.contains(BuiltInSources.gamesIdentifier)
 				|| heroPicked.contains(BuiltInSources.gamesName))
 				? arcadeEntries : []
-			let heroCandidates = (entries.filter {
-				heroPicked.isEmpty
-					|| heroPicked.contains($0.sourceKey)
-					|| ($0.sourceID.map { heroPicked.contains($0) } ?? false)
-			} + arcadeForHero)
+			// _balancedHero itself drops anything not from
+			// a chosen source, so candidates go in whole.
+			// Keep a balanced pool of 30 (the display takes
+			// ten): hiding an app then refills from the
+			// same source's next app instead of leaving
+			// that source short a slot. The sections
+			// snapshot already persists hero at cap 30.
+			let heroDated = (entries + arcadeForHero)
 				.map { (entry: $0, date: HomeView._heroLatestDate($0)) }
-				.sorted {
-					if $0.date != $1.date { return $0.date > $1.date }
-					return $0.entry.id < $1.entry.id
-				}
-				.map(\.entry)
-			var heroSeen = Set<String>()
-			var hero: [Entry] = []
-			for entry in heroCandidates
-			where heroSeen.insert(heroKey(entry)).inserted {
-				hero.append(entry)
-				if hero.count >= 10 { break }
-			}
-			out.hero = hero
+			out.hero = HomeView._balancedHero(
+				heroDated, picked: heroPicked, limit: 30)
 			// Top 10 Games candidates: latest strict Arcade
 			// games from its own chosen sources (max 3;
 			// none = every source; Arcade itself = whole
@@ -2184,7 +2412,12 @@ struct HomeView: View {
 			// like the hero. Keep 60 recent candidates:
 			// _applyTopChartsIfNeeded re-ranks them by real
 			// App Store rating + recency, and the headroom
-			// means hiding a game still leaves ten.
+			// means hiding a game still leaves ten. With
+			// sources chosen the 60 are shared EQUALLY
+			// (round-robin by recency, up to 60 newest per
+			// source considered) — a global newest-60 cut
+			// let one prolific chosen source fill the pool
+			// and the others never reached the rating pass.
 			let gamesDated = arcadeEntries
 				.filter {
 					HomeView._inTop10GamesSources(
@@ -2195,20 +2428,42 @@ struct HomeView: View {
 					if $0.date != $1.date { return $0.date > $1.date }
 					return $0.entry.id < $1.entry.id
 				}
-			var gamesSeen = Set<String>()
-			for dated in gamesDated {
-				let entry = dated.entry
-				guard gamesSeen.insert(heroKey(entry)).inserted,
-					  entry.normalizedName.isEmpty
-						|| gamesSeen.insert("n:" + entry.normalizedName).inserted
-				else { continue }
-				out.top10Games.append(entry)
-				if out.top10Games.count >= 60 { break }
+			if top10GamesPicked.isEmpty {
+				var gamesSeen = Set<String>()
+				for dated in gamesDated {
+					let entry = dated.entry
+					guard gamesSeen.insert(heroKey(entry)).inserted,
+						  entry.normalizedName.isEmpty
+							|| gamesSeen.insert("n:" + entry.normalizedName).inserted
+					else { continue }
+					out.top10Games.append(entry)
+					if out.top10Games.count >= 60 { break }
+				}
+			} else {
+				var perGroup: [String: Int] = [:]
+				var ranked: [Entry] = []
+				for dated in gamesDated {
+					let groups = HomeView._top10SourceGroups(
+						dated.entry, picked: top10GamesPicked,
+						allowOrigins: true)
+					guard groups.contains(where: {
+						(perGroup[$0] ?? 0) < 60
+					}) else { continue }
+					ranked.append(dated.entry)
+					for group in groups {
+						perGroup[group, default: 0] += 1
+					}
+				}
+				out.top10Games = HomeView._balancedTop10(
+					ranked, picked: top10GamesPicked, limit: 60,
+					allowOrigins: true)
 			}
 			if !gate.isCurrent(generation) { return Sections() }
 			var seen = Set<String>()
 			var seenNames = Set<String>()
-			for e in out.hero + byDate where e.hasScreenshots {
+			// Only the displayed ten hero apps lead
+			// Suggested; out.hero is a 30-deep refill pool.
+			for e in Array(out.hero.prefix(10)) + byDate where e.hasScreenshots {
 				// Bundle key AND normalized name, not entry id:
 				// an Arcade hero game and its origin-source copy
 				// are one game, and the same app re-uploaded
@@ -2341,85 +2596,139 @@ struct HomeView: View {
 			// sources (max 3 in Settings > Appearance > Home;
 			// none chosen = every source), using
 			// real counts where a source provides them (GitHub
-			// release assets, downloadCount in source JSON),
-			// deduped by bundle id keeping the highest count.
-			// When counts don't fill ten, _applyTopCharts fills
-			// from App Store top charts matched to the catalog,
-			// then newest. Keep 30 candidates so hiding apps
-			// still leaves ten visible.
-			// Dedupe by bundle AND normalized name (same app
-			// re-uploaded as feather_v1.4.1 is still Feather),
-			// keeping the copy with most downloads, then newest.
-			// The whole Top 10 pool comes from the chosen
-			// sources only, so the shelf still fills ten
-			// even when their apps never made the global
-			// top 30. Strict: a chosen source that is gone
+			// release assets, downloadCount in source JSON).
+			// With sources chosen they share the row EQUALLY
+			// (round-robin, see _balancedTop10): each source's
+			// own queue is its counted apps by downloads, then
+			// its newest, deduped inside that source only —
+			// the same app in two chosen sources keeps both
+			// copies as queue candidates and shows once
+			// without eating the second source's turn. The
+			// old global pool + mild per-source penalty let
+			// one prolific chosen source fill the shelf, and
+			// its global 60 cut could exclude a chosen source
+			// entirely. Arcade Games chosen here feeds from
+			// the aggregate like the hero (it is excluded
+			// from the general entries). When counts don't
+			// fill ten, _applyTopCharts fills from App Store
+			// top charts matched to the chosen sources, then
+			// newest — balancing again there. Keep 30
+			// candidates so hiding apps still leaves ten
+			// visible. Strict: a chosen source that is gone
 			// contributes nothing instead of silently
 			// falling back to every source.
-			let topEntries = top10Picked.isEmpty ? entries : entries.filter {
-				top10Picked.contains($0.sourceKey)
-					|| ($0.sourceID.map { top10Picked.contains($0) } ?? false)
-			}
-			let topByDate = top10Picked.isEmpty ? byDate : byDate.filter {
-				top10Picked.contains($0.sourceKey)
-					|| ($0.sourceID.map { top10Picked.contains($0) } ?? false)
-			}
-			var bestByKey: [String: Entry] = [:]
-			for e in topEntries {
-				for key in [(e.app.id ?? e.appKey).lowercased()]
-					+ (e.normalizedName.isEmpty ? [] : ["n:" + e.normalizedName]) {
-					if let existing = bestByKey[key] {
-						if (e.downloads ?? -1) > (existing.downloads ?? -1)
-							|| ((e.downloads ?? -1) == (existing.downloads ?? -1) && e.date > existing.date) {
-							bestByKey[key] = e
+			if !top10Picked.isEmpty {
+				let arcadeChosen = top10Picked.contains(
+					BuiltInSources.gamesIdentifier)
+					|| top10Picked.contains(BuiltInSources.gamesName)
+				let chosenEntries = entries.filter {
+					!HomeView._top10SourceGroups(
+						$0, picked: top10Picked).isEmpty
+				} + (arcadeChosen ? arcadeEntries : [])
+				var ranked: [Entry] = []
+				var perGroupCount: [String: Int] = [:]
+				var perGroupSeenB: [String: Set<String>] = [:]
+				var perGroupSeenN: [String: Set<String>] = [:]
+				func appendRanked(_ entry: Entry) {
+					guard let group = HomeView._top10SourceGroups(
+						entry, picked: top10Picked).first,
+						(perGroupCount[group] ?? 0) < 30
+					else { return }
+					let bundle = heroKey(entry)
+					guard perGroupSeenB[group, default: []]
+						.insert(bundle).inserted,
+						entry.normalizedName.isEmpty
+							|| perGroupSeenN[group, default: []]
+								.insert(entry.normalizedName).inserted
+					else { return }
+					ranked.append(entry)
+					perGroupCount[group, default: 0] += 1
+				}
+				let counted = chosenEntries
+					.filter { ($0.downloads ?? 0) > 0 }
+					.sorted {
+						if $0.downloads != $1.downloads {
+							return ($0.downloads ?? 0) > ($1.downloads ?? 0)
 						}
-					} else { bestByKey[key] = e }
+						if $0.date != $1.date { return $0.date > $1.date }
+						return $0.id < $1.id
+					}
+				counted.forEach(appendRanked)
+				let newest = chosenEntries
+					.map { (entry: $0, date: HomeView._heroLatestDate($0)) }
+					.sorted {
+						if $0.date != $1.date { return $0.date > $1.date }
+						return $0.entry.id < $1.entry.id
+					}
+				for dated in newest { appendRanked(dated.entry) }
+				out.top10 = HomeView._balancedTop10(
+					ranked, picked: top10Picked, limit: 30)
+			} else {
+				let topEntries = top10Picked.isEmpty ? entries : entries.filter {
+					top10Picked.contains($0.sourceKey)
+						|| ($0.sourceID.map { top10Picked.contains($0) } ?? false)
 				}
-			}
-			var distinctSeen = Set<String>()
-			let distinct = bestByKey.values.filter {
-				distinctSeen.insert(($0.app.id ?? $0.appKey).lowercased() + "|" + $0.normalizedName).inserted
-			}
-			let counted = distinct.filter { ($0.downloads ?? 0) > 0 }
-				.sorted {
-					if $0.downloads != $1.downloads { return ($0.downloads ?? 0) > ($1.downloads ?? 0) }
-					return $0.date > $1.date
+				let topByDate = top10Picked.isEmpty ? byDate : byDate.filter {
+					top10Picked.contains($0.sourceKey)
+						|| ($0.sourceID.map { top10Picked.contains($0) } ?? false)
 				}
-			// Candidate pool: counted (most-downloaded) first,
-			// then newest; greedy pick with a per-source penalty
-			// so one source can't fill the shelf, plus a small
-			// deterministic daily jitter so the line-up rotates
-			// day to day instead of staying fixed.
-			let daySeed = Int(Date.now.timeIntervalSince1970 / 86400)
-			func jitter(_ e: Entry) -> Double {
-				var h = daySeed
-				for u in e.normalizedName.utf8 { h = h &* 31 &+ Int(u) }
-				return Double(abs(h) % 100) / 100.0 * 6
-			}
-			var topPool: [(entry: Entry, base: Double)] = []
-			var topPoolSeenB = Set<String>(); var topPoolSeenN = Set<String>()
-			for (i, e) in (counted + topByDate).enumerated() {
-				let b = (e.app.id ?? e.appKey).lowercased()
-				guard topPoolSeenB.insert(b).inserted,
-					  e.normalizedName.isEmpty
-						|| topPoolSeenN.insert(e.normalizedName).inserted
-				else { continue }
-				// Counted apps keep a strong lead (most-downloaded
-				// logic); newest fillers follow by recency rank.
-				let base = i < counted.count ? 1000.0 - Double(i) * 10 : 500.0 - Double(i - counted.count)
-				topPool.append((e, base + jitter(e)))
-				if topPool.count >= 60 { break }
-			}
-			var topSourcePicks: [String: Int] = [:]
-			while out.top10.count < 30, !topPool.isEmpty {
-				var best = 0; var bestScore = -Double.infinity
-				for (i, cand) in topPool.enumerated() {
-					let score = cand.base - Double(topSourcePicks[cand.entry.sourceKey] ?? 0) * 25
-					if score > bestScore { bestScore = score; best = i }
+				var bestByKey: [String: Entry] = [:]
+				for e in topEntries {
+					for key in [(e.app.id ?? e.appKey).lowercased()]
+						+ (e.normalizedName.isEmpty ? [] : ["n:" + e.normalizedName]) {
+						if let existing = bestByKey[key] {
+							if (e.downloads ?? -1) > (existing.downloads ?? -1)
+								|| ((e.downloads ?? -1) == (existing.downloads ?? -1) && e.date > existing.date) {
+								bestByKey[key] = e
+							}
+						} else { bestByKey[key] = e }
+					}
 				}
-				let picked = topPool.remove(at: best).entry
-				topSourcePicks[picked.sourceKey, default: 0] += 1
-				out.top10.append(picked)
+				var distinctSeen = Set<String>()
+				let distinct = bestByKey.values.filter {
+					distinctSeen.insert(($0.app.id ?? $0.appKey).lowercased() + "|" + $0.normalizedName).inserted
+				}
+				let counted = distinct.filter { ($0.downloads ?? 0) > 0 }
+					.sorted {
+						if $0.downloads != $1.downloads { return ($0.downloads ?? 0) > ($1.downloads ?? 0) }
+						return $0.date > $1.date
+					}
+				// Candidate pool: counted (most-downloaded) first,
+				// then newest; greedy pick with a per-source penalty
+				// so one source can't fill the shelf, plus a small
+				// deterministic daily jitter so the line-up rotates
+				// day to day instead of staying fixed.
+				let daySeed = Int(Date.now.timeIntervalSince1970 / 86400)
+				func jitter(_ e: Entry) -> Double {
+					var h = daySeed
+					for u in e.normalizedName.utf8 { h = h &* 31 &+ Int(u) }
+					return Double(abs(h) % 100) / 100.0 * 6
+				}
+				var topPool: [(entry: Entry, base: Double)] = []
+				var topPoolSeenB = Set<String>(); var topPoolSeenN = Set<String>()
+				for (i, e) in (counted + topByDate).enumerated() {
+					let b = (e.app.id ?? e.appKey).lowercased()
+					guard topPoolSeenB.insert(b).inserted,
+						  e.normalizedName.isEmpty
+							|| topPoolSeenN.insert(e.normalizedName).inserted
+					else { continue }
+					// Counted apps keep a strong lead (most-downloaded
+					// logic); newest fillers follow by recency rank.
+					let base = i < counted.count ? 1000.0 - Double(i) * 10 : 500.0 - Double(i - counted.count)
+					topPool.append((e, base + jitter(e)))
+					if topPool.count >= 60 { break }
+				}
+				var topSourcePicks: [String: Int] = [:]
+				while out.top10.count < 30, !topPool.isEmpty {
+					var best = 0; var bestScore = -Double.infinity
+					for (i, cand) in topPool.enumerated() {
+						let score = cand.base - Double(topSourcePicks[cand.entry.sourceKey] ?? 0) * 25
+						if score > bestScore { bestScore = score; best = i }
+					}
+					let picked = topPool.remove(at: best).entry
+					topSourcePicks[picked.sourceKey, default: 0] += 1
+					out.top10.append(picked)
+				}
 			}
 			var bySource: [String: [Entry]] = [:]
 			var counts: [String: Int] = [:]
@@ -2798,27 +3107,77 @@ struct HomeView: View {
 			// Games to Try keeps the full-catalog maps.
 			let (topByBundle, topByName) = top10Picked.isEmpty
 				? (byBundle, byName)
-				: maps(for: entries.filter {
-					top10Picked.contains($0.sourceKey)
-						|| ($0.sourceID.map { top10Picked.contains($0) } ?? false)
-				})
+				: ([:], [:])
 			func key(_ e: Entry) -> String {
 				(e.app.id ?? e.appKey).lowercased() + "|" + e.normalizedName
 			}
 			var top: [Entry]?
 			if !chart.isEmpty {
-				var result: [Entry] = []
-				var seen = Set<String>()
-				func push(_ e: Entry) {
-					if seen.insert(key(e)).inserted { result.append(e) }
+				if top10Picked.isEmpty {
+					var result: [Entry] = []
+					var seen = Set<String>()
+					func push(_ e: Entry) {
+						if seen.insert(key(e)).inserted { result.append(e) }
+					}
+					counted.forEach(push)
+					for item in chart where result.count < 30 {
+						if let e = topByBundle[item.bundleID]
+							?? topByName[item.name.lowercased().filter { $0.isLetter || $0.isNumber }] { push(e) }
+					}
+					currentTop.forEach { if result.count < 30 { push($0) } }
+					if result.count > counted.count { top = result }
+				} else {
+					// Chosen sources share the chart pass
+					// EQUALLY too: every chosen source's copy
+					// of a chart app enters that source's
+					// queue (counted first, then chart order,
+					// then the current pool), and the result
+					// is round-robin balanced. The old pass
+					// pushed counted + chart matches globally,
+					// so one chosen source could take the
+					// whole row back after a balanced rebuild.
+					// Arcade copies ride in via currentTop
+					// (the aggregate is not in `entries`).
+					let chosenChartEntries = entries.filter {
+						!HomeView._top10SourceGroups(
+							$0, picked: top10Picked).isEmpty
+					} + currentTop.filter {
+						$0.sourceKey == BuiltInSources.gamesIdentifier
+					}
+					var copiesByBundle: [String: [Entry]] = [:]
+					var copiesByName: [String: [Entry]] = [:]
+					for e in chosenChartEntries {
+						if let id = e.app.id?.lowercased() {
+							copiesByBundle[id, default: []].append(e)
+						}
+						if !e.normalizedName.isEmpty {
+							copiesByName[e.normalizedName, default: []].append(e)
+						}
+					}
+					var ranked = counted
+					var chartMatched = false
+					for item in chart {
+						let copies = copiesByBundle[item.bundleID]
+							?? copiesByName[item.name.lowercased()
+								.filter { $0.isLetter || $0.isNumber }]
+							?? []
+						if !copies.isEmpty { chartMatched = true }
+						ranked += copies.sorted {
+							if $0.downloads != $1.downloads {
+								return ($0.downloads ?? 0) > ($1.downloads ?? 0)
+							}
+							if $0.date != $1.date { return $0.date > $1.date }
+							return $0.id < $1.id
+						}
+					}
+					ranked += currentTop
+					let result = HomeView._balancedTop10(
+						ranked, picked: top10Picked, limit: 30)
+					if chartMatched,
+					   result.map(\.id) != currentTop.map(\.id) {
+						top = result
+					}
 				}
-				counted.forEach(push)
-				for item in chart where result.count < 30 {
-					if let e = topByBundle[item.bundleID]
-						?? topByName[item.name.lowercased().filter { $0.isLetter || $0.isNumber }] { push(e) }
-				}
-				currentTop.forEach { if result.count < 30 { push($0) } }
-				if result.count > counted.count { top = result }
 			}
 			var games: [Entry]?
 			if !gamesChart.isEmpty {
@@ -2932,6 +3291,10 @@ struct HomeView: View {
 	/// Games with no App Store listing/rating keep a
 	/// recency-only score below every rated game, so the
 	/// row still fills from his sources alone offline.
+	/// With sources chosen the score orders each source's
+	/// own queue and the row is shared EQUALLY
+	/// (round-robin) — a global score sort let the
+	/// best-rated chosen source take every slot.
 	private func _rankTop10Games(_ candidates: [Entry]) async -> [Entry]? {
 		let pool = candidates.filter { _inTop10GamesSources($0) }
 		guard pool.count > 1 else { return nil }
@@ -2966,11 +3329,14 @@ struct HomeView: View {
 				return $0.entry.id < $1.entry.id
 			}
 			.map(\.entry)
+		let balanced = Self._balancedTop10(
+			ranked, picked: _top10GamesPicked,
+			limit: ranked.count, allowOrigins: true)
 		// Candidates outside the chosen Games sources keep
 		// their place after the ranked pool (display filter
 		// hides them anyway; nothing is dropped).
 		let rest = candidates.filter { !_inTop10GamesSources($0) }
-		let result = ranked + rest
+		let result = balanced + rest
 		return result.map(\.id) == candidates.map(\.id) ? nil : result
 	}
 

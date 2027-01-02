@@ -97,6 +97,7 @@ enum AppOpener {
 	private static var _installedInFlight = Set<String>()
 
 	static func refreshInstalled(anyOf bundleIDs: [String],
+	                             forceFresh: Bool = false,
 	                             completion: @escaping (Bool) -> Void) {
 		var seen = Set<String>()
 		let ids = bundleIDs.filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -106,11 +107,15 @@ enum AppOpener {
 		}
 		_installedCacheLock.lock()
 		let now = Date()
-		let stale = ids.filter { id in
+		// forceFresh is for foreground/library changes: an
+		// install or uninstall that just happened must flip
+		// GET<->OPEN now, not after the 30s display cache.
+		let stale = forceFresh ? ids : ids.filter { id in
 			guard let hit = _installedCache[id] else { return true }
 			return now.timeIntervalSince(hit.at) >= 30
 		}
-		let cachedHit = ids.contains { _installedCache[$0]?.installed == true }
+		let cachedHit = !forceFresh
+			&& ids.contains { _installedCache[$0]?.installed == true }
 		_installedCacheLock.unlock()
 		if stale.isEmpty {
 			DispatchQueue.main.async { completion(cachedHit) }
@@ -120,8 +125,10 @@ enum AppOpener {
 			var installed = cachedHit
 			for id in stale {
 				_installedCacheLock.lock()
+				// A forced burst still coalesces duplicates
+				// answered within 2s by the first caller.
 				if let hit = _installedCache[id],
-				   Date().timeIntervalSince(hit.at) < 30 {
+				   Date().timeIntervalSince(hit.at) < (forceFresh ? 2 : 30) {
 					installed = installed || hit.installed
 					_installedCacheLock.unlock()
 					continue

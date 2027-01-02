@@ -457,6 +457,7 @@ extension SourceAppsDetailView {
 					SelectSourceButton(choice: choice)
 				} else {
 					DownloadButtonView(app: app, source: source)
+						.contextMenu { _getLongPressMenu }
 				}
 			}
 				.layoutPriority(1)
@@ -480,6 +481,49 @@ extension SourceAppsDetailView {
 						.wasmGlassButton(corner: 14)
 				}
 					.buttonStyle(.borderless)
+			}
+		}
+	}
+
+	/// Long-press on GET (detail page only): download the
+	/// IPA, share/copy its download URL, copy the bundle
+	/// ID. Items whose value the source entry doesn't
+	/// carry are omitted, never shown dead.
+	@ViewBuilder
+	private var _getLongPressMenu: some View {
+		if app.currentDownloadUrl != nil {
+			Button {
+				NBHaptic.tap()
+				DownloadManager.shared.startDownload(
+					for: app,
+					from: SourcesViewModel.shared.sourceID(for: source))
+			} label: {
+				Label(String.localized("Download IPA"),
+					  systemImage: "arrow.down.circle")
+			}
+		}
+		Section {
+			if let url = app.currentDownloadUrl {
+				ShareLink(item: url) {
+					Label(String.localized("Share Download URL"),
+						  systemImage: "square.and.arrow.up")
+				}
+			}
+			if let bundleID = app.id, !bundleID.isEmpty {
+				Button {
+					UIPasteboard.general.string = bundleID
+				} label: {
+					Label(String.localized("Copy Bundle ID"),
+						  systemImage: "doc.on.doc")
+				}
+			}
+			if let url = app.currentDownloadUrl {
+				Button {
+					UIPasteboard.general.string = url.absoluteString
+				} label: {
+					Label(String.localized("Copy Download URL"),
+						  systemImage: "link")
+				}
 			}
 		}
 	}

@@ -230,7 +230,7 @@ struct HomeGetButton: View {
 			.flatMap { [$0.entry.identifier, $0.entry.originalIdentifier].compactMap { $0 } } + [bundleID]
 	}
 
-	private func _refreshInstalled() {
+	private func _refreshInstalled(forceFresh: Bool = false) {
 		guard let bundleID = app.id, _checker.libraryKeys.contains(bundleID) else {
 			_isInstalled = false
 			_installedKey = app.currentUniqueId
@@ -247,7 +247,7 @@ struct HomeGetButton: View {
 		// synchronous LS asks from every pill on foreground
 		// return froze the first frames back.
 		let key = app.currentUniqueId
-		AppOpener.refreshInstalled(anyOf: ids) { installed in
+		AppOpener.refreshInstalled(anyOf: ids, forceFresh: forceFresh) { installed in
 			// Tagged, not compared against the captured app:
 			// if this state now serves another app, the key
 			// mismatch keeps this answer off its pill.
@@ -353,7 +353,7 @@ struct HomeGetButton: View {
 		.onReceive(DownloadManager.shared.$downloads.dropFirst()) { _syncDownloadOnly(in: $0) }
 		.onReceive(AppUpdateChecker.shared.$updates.dropFirst()) { _ in _syncSignature() }
 		.onReceive(AppUpdateChecker.shared.$libraryKeys.dropFirst()) { _ in _syncSignature() }
-		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in _refreshInstalled() }
+		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in _refreshInstalled(forceFresh: true) }
 		.contextMenu { _quickActions }
 		.alert(String.localized("Couldn't open that app"), isPresented: Binding(get: { _openFailure != nil }, set: { if !$0 { _openFailure = nil } })) {
 			Button(String.localized("OK"), role: .cancel) {}
