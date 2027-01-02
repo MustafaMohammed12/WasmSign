@@ -117,7 +117,11 @@ struct LibraryView: View {
 
     // MARK: Body
     var body: some View {
-        NBNavigationView(String.localized("Library")) {
+        // Inline title: a large title collapses as the list
+        // scrolls and dragged the pinned search box up with
+        // it. Constant bar height + the search field outside
+        // the scroll view keeps the box exactly in place.
+        NBNavigationView(String.localized("Library"), displayMode: .inline) {
             mainContent
                 .tabPage()
                 .toolbar {
@@ -208,19 +212,24 @@ struct LibraryView: View {
     @ViewBuilder
     private var mainContent: some View {
         ScrollViewReader { proxy in
-            NBListAdaptable {
-                WasmPullMarker(model: _pullRefresh, space: "wasmLibraryScroll")
-                appsListContent
+            // Search field lives outside the scroll view, in a
+            // fixed stack above the list: scrolling, overscroll
+            // and pull-to-refresh move only the rows, never
+            // the box. (It used to sit in a top safeAreaInset,
+            // which travelled with the collapsing large title.)
+            VStack(spacing: 0) {
+                _searchBar
+                NBListAdaptable {
+                    WasmPullMarker(model: _pullRefresh, space: "wasmLibraryScroll")
+                    appsListContent
+                }
+                // Segmented-scope / expiring switches spring the
+                // section swap instead of snapping.
+                .wasmAnimated(_selectedScope)
+                .wasmAnimated(_expiringOnly)
+                .scrollDismissesKeyboard(.interactively)
+                .wasmPullRefresh(model: _pullRefresh, space: "wasmLibraryScroll") { await _refresh() }
             }
-            // Segmented-scope / expiring switches spring the
-            // section swap instead of snapping.
-            .wasmAnimated(_selectedScope)
-            .wasmAnimated(_expiringOnly)
-            // Compact custom search field: the system
-            // .searchable pill rendered oversized here.
-            .safeAreaInset(edge: .top, spacing: 0) { _searchBar }
-            .scrollDismissesKeyboard(.interactively)
-            .wasmPullRefresh(model: _pullRefresh, space: "wasmLibraryScroll") { await _refresh() }
             .onAppear {
                 scrollProxy = proxy
             }
