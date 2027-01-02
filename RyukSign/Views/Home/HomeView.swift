@@ -2319,7 +2319,7 @@ struct HomeView: View {
 							BuiltInSources.gamesIdentifier)
 							|| top10GamesPicked.contains(
 								BuiltInSources.gamesName) {
-							groups.append(BuiltInSources.gamesIdentifier)
+							groups.insert(BuiltInSources.gamesIdentifier)
 						}
 						return Array(groups)
 					}
