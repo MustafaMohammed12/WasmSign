@@ -39,6 +39,20 @@ $(SCHEMES):
 
 	mv "$(APP)/$@.app" "$(STAGE)/Payload/$@.app"
 
+	# ellekit.deb must ship byte-identical to the source .deb.
+	# Xcode's copy-phase strip (COPY_PHASE_STRIP/STRIP_INSTALLED_PRODUCT)
+	# treats the .deb as a static ar archive and rewrites it BSD-style:
+	# __.SYMDEF member added, names moved into member bodies (#1/20),
+	# debian-binary/control members mangled, and the data member's
+	# declared size ends up larger than the file. The app's ar reader
+	# then threw ARError on every sign that needed ElleKit (any tweak
+	# injection into an app without CydiaSubstrate). Overwrite whatever
+	# the build put in the bundle with the pristine source file.
+	cp "RyukSign/Resources/ellekit.deb" "$(STAGE)/Payload/$@.app/ellekit.deb"
+	cmp "RyukSign/Resources/ellekit.deb" "$(STAGE)/Payload/$@.app/ellekit.deb" \
+	    || { echo "error: ellekit.deb in bundle differs from source" >&2; exit 1; }
+	@echo "ellekit.deb verified byte-identical to source"
+
 	# Bundled fixes must ship in BOTH the bundle root and Frameworks/:
 	# self-signing once stripped/relocated the root copy and the app
 	# then failed every sign with "Missing file: FilePickerFix.dylib".
@@ -79,6 +93,11 @@ $(SCHEMES):
 	        || { echo "error: $$entry missing from packages/Wasmio.ipa" >&2; exit 1; }; \
 	done
 	@echo "Bundled dylibs verified inside packages/Wasmio.ipa"
+	# Same byte-identical check against the final IPA: a zip/strip
+	# step that mangled ellekit.deb is exactly the ARError bug above.
+	unzip -p "packages/Wasmio.ipa" "Payload/$@.app/ellekit.deb" | cmp - "RyukSign/Resources/ellekit.deb" \
+	    || { echo "error: ellekit.deb inside packages/Wasmio.ipa differs from source" >&2; exit 1; }
+	@echo "ellekit.deb verified byte-identical inside packages/Wasmio.ipa"
 	# Same alternate-icon verification against the final IPA
 	# itself: staging checks cannot catch a zip step that
 	# dropped or mangled icon files/declarations.
