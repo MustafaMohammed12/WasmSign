@@ -1668,7 +1668,7 @@ struct HomeView: View {
 				.filter { picked.contains($0) }
 			if groups.isEmpty, arcadeChosen,
 			   entry.sourceKey == BuiltInSources.gamesIdentifier {
-				groups.append(BuiltInSources.gamesIdentifier)
+				groups.insert(BuiltInSources.gamesIdentifier)
 			}
 			if groups.isEmpty, !arcadeChosen {
 				// Snapshot/older pool without origin keys:
@@ -2319,7 +2319,7 @@ struct HomeView: View {
 							BuiltInSources.gamesIdentifier)
 							|| top10GamesPicked.contains(
 								BuiltInSources.gamesName) {
-							groups.append(BuiltInSources.gamesIdentifier)
+							groups.insert(BuiltInSources.gamesIdentifier)
 						}
 						return Array(groups)
 					}
